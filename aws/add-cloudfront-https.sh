@@ -111,13 +111,26 @@ aws cloudfront wait distribution-deployed \
 echo "✅ CloudFront distribution is deployed!"
 echo "🔄 Updating ECS service with CloudFront URL..."
 
-TASK_DEF_ARN=$(aws ecs describe-services \
-  --cluster "$CLUSTER_NAME" \
-  --services "$SERVICE_NAME" \
-  --profile "$PROFILE" \
-  --region "$REGION" \
-  --query 'Services[0].TaskDefinition' \
-  --output text)
+TASK_DEF_ARN=""
+for attempt in {1..10}; do
+  TASK_DEF_ARN=$(aws ecs describe-services \
+    --cluster "$CLUSTER_NAME" \
+    --services "$SERVICE_NAME" \
+    --profile "$PROFILE" \
+    --region "$REGION" \
+    --query 'services[0].taskDefinition' \
+    --output text)
+  if [ -n "$TASK_DEF_ARN" ] && [ "$TASK_DEF_ARN" != "None" ]; then
+    break
+  fi
+  echo "⏳ Waiting for ECS task definition to be available (attempt $attempt/10)..."
+  sleep 5
+done
+
+if [ -z "$TASK_DEF_ARN" ] || [ "$TASK_DEF_ARN" = "None" ]; then
+  echo "❌ Could not resolve ECS task definition ARN for $SERVICE_NAME"
+  exit 1
+fi
 
 TASK_DEF_JSON=$(aws ecs describe-task-definition \
   --task-definition "$TASK_DEF_ARN" \
@@ -134,6 +147,7 @@ UPDATED_TASK_DEF_JSON=$(echo "$TASK_DEF_JSON" | jq --arg url "https://$CLOUDFRON
       .
     end
   )
+  | . as $td
   | {
       family,
       networkMode,
@@ -143,9 +157,13 @@ UPDATED_TASK_DEF_JSON=$(echo "$TASK_DEF_JSON" | jq --arg url "https://$CLOUDFRON
       executionRoleArn,
       taskRoleArn,
       containerDefinitions,
-      volumes,
-      runtimePlatform
-    }')
+      volumes
+    } as $base
+  | if $td.runtimePlatform != null then
+      $base + {runtimePlatform: $td.runtimePlatform}
+    else
+      $base
+    end')
 
 NEW_TASK_DEF_ARN=$(aws ecs register-task-definition \
   --cli-input-json "$UPDATED_TASK_DEF_JSON" \
