@@ -1,0 +1,645 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'Karakeep - AWS Infrastructure'
+
+Parameters:
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Environment name
+
+  UseExistingVpc:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: Use an existing VPC and subnets
+
+  ExistingVpcId:
+    Type: String
+    Default: ""
+    Description: Existing VPC ID when UseExistingVpc=true
+
+  ExistingPublicSubnetIds:
+    Type: String
+    Default: ""
+    Description: Comma-separated public subnet IDs when UseExistingVpc=true
+
+  ExistingPrivateSubnetIds:
+    Type: String
+    Default: ""
+    Description: Comma-separated private subnet IDs when UseExistingVpc=true
+
+  VpcCidr:
+    Type: String
+    Default: 10.20.0.0/16
+    Description: CIDR block for VPC
+
+  PublicSubnetCidr1:
+    Type: String
+    Default: 10.20.1.0/24
+    Description: CIDR block for public subnet 1
+
+  PublicSubnetCidr2:
+    Type: String
+    Default: 10.20.2.0/24
+    Description: CIDR block for public subnet 2
+
+  PrivateSubnetCidr1:
+    Type: String
+    Default: 10.20.3.0/24
+    Description: CIDR block for private subnet 1
+
+  PrivateSubnetCidr2:
+    Type: String
+    Default: 10.20.4.0/24
+    Description: CIDR block for private subnet 2
+
+  ImageTag:
+    Type: String
+    Default: latest
+    Description: Docker image tag for Karakeep
+
+  AssetBucketName:
+    Type: String
+    Default: ""
+    Description: Optional S3 bucket name for assets. Leave empty to auto-generate.
+
+  NextAuthSecretArn:
+    Type: String
+    Default: ""
+    Description: ARN for the NEXTAUTH_SECRET secret in Secrets Manager
+
+  MeiliMasterKeySecretArn:
+    Type: String
+    Default: ""
+    Description: ARN for the MEILI_MASTER_KEY secret in Secrets Manager
+
+  OpenAiKeySecretArn:
+    Type: String
+    Default: ""
+    Description: ARN for the OPENAI_API_KEY secret in Secrets Manager
+
+  AssetStoreAccessKeySecretArn:
+    Type: String
+    Default: ""
+    Description: ARN for the ASSET_STORE_S3_ACCESS_KEY_ID secret in Secrets Manager
+
+  AssetStoreSecretKeySecretArn:
+    Type: String
+    Default: ""
+    Description: ARN for the ASSET_STORE_S3_SECRET_ACCESS_KEY secret in Secrets Manager
+
+Resources:
+  # VPC and Networking
+  VPC:
+    Type: AWS::EC2::VPC
+    Condition: CreateVpc
+    Properties:
+      CidrBlock: !Ref VpcCidr
+      EnableDnsHostnames: true
+      EnableDnsSupport: true
+      Tags:
+        - Key: Name
+          Value: !Sub '${Environment}-karakeep-vpc'
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Condition: CreateVpc
+    Properties:
+      Tags:
+        - Key: Name
+          Value: !Sub '${Environment}-karakeep-igw'
+
+  AttachGateway:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Condition: CreateVpc
+    Properties:
+      VpcId: !Ref VPC
+      InternetGatewayId: !Ref InternetGateway
+
+  # Public Subnets
+  PublicSubnet1:
+    Type: AWS::EC2::Subnet
+    Condition: CreateVpc
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: !Ref PublicSubnetCidr1
+      AvailabilityZone: !Select [0, !GetAZs '']
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: !Sub '${Environment}-karakeep-public-subnet-1'
+
+  PublicSubnet2:
+    Type: AWS::EC2::Subnet
+    Condition: CreateVpc
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: !Ref PublicSubnetCidr2
+      AvailabilityZone: !Select [1, !GetAZs '']
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: !Sub '${Environment}-karakeep-public-subnet-2'
+
+  # Private Subnets
+  PrivateSubnet1:
+    Type: AWS::EC2::Subnet
+    Condition: CreateVpc
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: !Ref PrivateSubnetCidr1
+      AvailabilityZone: !Select [0, !GetAZs '']
+      Tags:
+        - Key: Name
+          Value: !Sub '${Environment}-karakeep-private-subnet-1'
+
+  PrivateSubnet2:
+    Type: AWS::EC2::Subnet
+    Condition: CreateVpc
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: !Ref PrivateSubnetCidr2
+      AvailabilityZone: !Select [1, !GetAZs '']
+      Tags:
+        - Key: Name
+          Value: !Sub '${Environment}-karakeep-private-subnet-2'
+
+  # Route Tables
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Condition: CreateVpc
+    Properties:
+      VpcId: !Ref VPC
+      Tags:
+        - Key: Name
+          Value: !Sub '${Environment}-karakeep-public-rt'
+
+  PublicRoute:
+    Type: AWS::EC2::Route
+    Condition: CreateVpc
+    DependsOn: AttachGateway
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  PublicSubnet1RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Condition: CreateVpc
+    Properties:
+      SubnetId: !Ref PublicSubnet1
+      RouteTableId: !Ref PublicRouteTable
+
+  PublicSubnet2RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Condition: CreateVpc
+    Properties:
+      SubnetId: !Ref PublicSubnet2
+      RouteTableId: !Ref PublicRouteTable
+
+  # NAT Gateway for private subnets
+  NATGateway:
+    Type: AWS::EC2::NatGateway
+    Condition: CreateVpc
+    Properties:
+      AllocationId: !GetAtt ElasticIP.AllocationId
+      SubnetId: !Ref PublicSubnet1
+      Tags:
+        - Key: Name
+          Value: !Sub '${Environment}-karakeep-nat'
+
+  ElasticIP:
+    Type: AWS::EC2::EIP
+    Condition: CreateVpc
+    DependsOn: AttachGateway
+    Properties:
+      Domain: vpc
+
+  PrivateRouteTable:
+    Type: AWS::EC2::RouteTable
+    Condition: CreateVpc
+    Properties:
+      VpcId: !Ref VPC
+      Tags:
+        - Key: Name
+          Value: !Sub '${Environment}-karakeep-private-rt'
+
+  PrivateRoute:
+    Type: AWS::EC2::Route
+    Condition: CreateVpc
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref NATGateway
+
+  PrivateSubnet1RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Condition: CreateVpc
+    Properties:
+      SubnetId: !Ref PrivateSubnet1
+      RouteTableId: !Ref PrivateRouteTable
+
+  PrivateSubnet2RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Condition: CreateVpc
+    Properties:
+      SubnetId: !Ref PrivateSubnet2
+      RouteTableId: !Ref PrivateRouteTable
+
+  # Security Groups
+  ALBSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Security group for Application Load Balancer
+      VpcId: !If [CreateVpc, !Ref VPC, !Ref ExistingVpcId]
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+
+  ECSSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Security group for ECS tasks
+      VpcId: !If [CreateVpc, !Ref VPC, !Ref ExistingVpcId]
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 3000
+          ToPort: 3000
+          SourceSecurityGroupId: !Ref ALBSecurityGroup
+
+  EFSSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Security group for EFS
+      VpcId: !If [CreateVpc, !Ref VPC, !Ref ExistingVpcId]
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 2049
+          ToPort: 2049
+          SourceSecurityGroupId: !Ref ECSSecurityGroup
+
+  # Assets S3 Bucket
+  AssetsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !If
+        - HasAssetBucketName
+        - !Ref AssetBucketName
+        - !Sub '${Environment}-karakeep-assets-${AWS::AccountId}-${AWS::Region}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+
+  # EFS
+  KarakeepFileSystem:
+    Type: AWS::EFS::FileSystem
+    Properties:
+      Encrypted: true
+      PerformanceMode: generalPurpose
+      ThroughputMode: bursting
+      FileSystemTags:
+        - Key: Name
+          Value: !Sub '${Environment}-karakeep-efs'
+
+  KarakeepMountTarget1:
+    Type: AWS::EFS::MountTarget
+    Properties:
+      FileSystemId: !Ref KarakeepFileSystem
+      SubnetId: !If
+        - CreateVpc
+        - !Ref PrivateSubnet1
+        - !Select [0, !Split [",", !Ref ExistingPrivateSubnetIds]]
+      SecurityGroups:
+        - !Ref EFSSecurityGroup
+
+  KarakeepMountTarget2:
+    Type: AWS::EFS::MountTarget
+    Properties:
+      FileSystemId: !Ref KarakeepFileSystem
+      SubnetId: !If
+        - CreateVpc
+        - !Ref PrivateSubnet2
+        - !Select [1, !Split [",", !Ref ExistingPrivateSubnetIds]]
+      SecurityGroups:
+        - !Ref EFSSecurityGroup
+
+  KarakeepDataAccessPoint:
+    Type: AWS::EFS::AccessPoint
+    Properties:
+      FileSystemId: !Ref KarakeepFileSystem
+      PosixUser:
+        Uid: "1000"
+        Gid: "1000"
+      RootDirectory:
+        Path: /data
+        CreationInfo:
+          OwnerUid: "1000"
+          OwnerGid: "1000"
+          Permissions: "750"
+
+  # Application Load Balancer
+  ApplicationLoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: !Sub '${Environment}-karakeep-alb'
+      Scheme: internet-facing
+      Type: application
+      SecurityGroups:
+        - !Ref ALBSecurityGroup
+      Subnets:
+        - !If
+          - CreateVpc
+          - !Ref PublicSubnet1
+          - !Select [0, !Split [",", !Ref ExistingPublicSubnetIds]]
+        - !If
+          - CreateVpc
+          - !Ref PublicSubnet2
+          - !Select [1, !Split [",", !Ref ExistingPublicSubnetIds]]
+
+  ALBListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref ALBTargetGroup
+      LoadBalancerArn: !Ref ApplicationLoadBalancer
+      Port: 80
+      Protocol: HTTP
+
+  ALBTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub '${Environment}-karakeep-tg'
+      Port: 3000
+      Protocol: HTTP
+      TargetType: ip
+      VpcId: !If [CreateVpc, !Ref VPC, !Ref ExistingVpcId]
+      HealthCheckPath: /api/health
+      HealthCheckIntervalSeconds: 30
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 2
+
+  # ECS Cluster
+  ECSCluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      ClusterName: !Sub '${Environment}-karakeep-cluster'
+      CapacityProviders:
+        - FARGATE
+      DefaultCapacityProviderStrategy:
+        - CapacityProvider: FARGATE
+          Weight: 1
+
+  # CloudWatch Log Group
+  CloudWatchLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/ecs/${Environment}-karakeep'
+      RetentionInDays: 14
+
+  # IAM Roles
+  ECSExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${Environment}-karakeep-execution-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+      Policies:
+        - PolicyName: SecretsAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - secretsmanager:GetSecretValue
+                Resource:
+                  - !Sub 'arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${Environment}-*'
+
+  ECSTaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${Environment}-karakeep-task-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: SecretsAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - secretsmanager:GetSecretValue
+                Resource:
+                  - !Sub 'arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${Environment}-*'
+        - PolicyName: AssetsBucketAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:DeleteObject
+                  - s3:ListBucket
+                Resource:
+                  - !GetAtt AssetsBucket.Arn
+                  - !Sub '${AssetsBucket.Arn}/*'
+        - PolicyName: EfsAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - elasticfilesystem:ClientMount
+                  - elasticfilesystem:ClientWrite
+                  - elasticfilesystem:ClientRootAccess
+                Resource:
+                  - !GetAtt KarakeepFileSystem.Arn
+                  - !GetAtt KarakeepDataAccessPoint.Arn
+
+  # ECS Task Definition
+  ECSTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub '${Environment}-karakeep-task'
+      NetworkMode: awsvpc
+      RequiresCompatibilities:
+        - FARGATE
+      Cpu: 1024
+      Memory: 2048
+      ExecutionRoleArn: !GetAtt ECSExecutionRole.Arn
+      TaskRoleArn: !GetAtt ECSTaskRole.Arn
+      Volumes:
+        - Name: data-volume
+          EFSVolumeConfiguration:
+            FilesystemId: !Ref KarakeepFileSystem
+            TransitEncryption: ENABLED
+            AuthorizationConfig:
+              AccessPointId: !Ref KarakeepDataAccessPoint
+              IAM: ENABLED
+      ContainerDefinitions:
+        - Name: karakeep-web
+          Image: !Sub '${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/karakeep:${ImageTag}'
+          PortMappings:
+            - ContainerPort: 3000
+              Protocol: tcp
+          Environment:
+            - Name: DATA_DIR
+              Value: /data
+            - Name: MEILI_ADDR
+              Value: http://127.0.0.1:7700
+            - Name: BROWSER_WEB_URL
+              Value: http://127.0.0.1:9222
+            - Name: NEXTAUTH_URL
+              Value: !Sub 'http://${ApplicationLoadBalancer.DNSName}'
+            - Name: ASSET_STORE_S3_ENDPOINT
+              Value: !Sub 'https://s3.${AWS::Region}.amazonaws.com'
+            - Name: ASSET_STORE_S3_REGION
+              Value: !Ref AWS::Region
+            - Name: ASSET_STORE_S3_BUCKET
+              Value: !Ref AssetsBucket
+          Secrets:
+            - Name: NEXTAUTH_SECRET
+              ValueFrom: !Ref NextAuthSecretArn
+            - Name: MEILI_MASTER_KEY
+              ValueFrom: !Ref MeiliMasterKeySecretArn
+            - Name: OPENAI_API_KEY
+              ValueFrom: !Ref OpenAiKeySecretArn
+            - Name: ASSET_STORE_S3_ACCESS_KEY_ID
+              ValueFrom: !Ref AssetStoreAccessKeySecretArn
+            - Name: ASSET_STORE_S3_SECRET_ACCESS_KEY
+              ValueFrom: !Ref AssetStoreSecretKeySecretArn
+          MountPoints:
+            - ContainerPath: /data
+              SourceVolume: data-volume
+              ReadOnly: false
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref CloudWatchLogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: ecs
+
+        - Name: chrome
+          Image: gcr.io/zenika-hub/alpine-chrome:124
+          Command:
+            - --no-sandbox
+            - --disable-gpu
+            - --disable-dev-shm-usage
+            - --remote-debugging-address=0.0.0.0
+            - --remote-debugging-port=9222
+            - --hide-scrollbars
+          PortMappings:
+            - ContainerPort: 9222
+              Protocol: tcp
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref CloudWatchLogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: chrome
+
+        - Name: meilisearch
+          Image: getmeili/meilisearch:v1.13.3
+          PortMappings:
+            - ContainerPort: 7700
+              Protocol: tcp
+          Environment:
+            - Name: MEILI_NO_ANALYTICS
+              Value: "true"
+          Secrets:
+            - Name: MEILI_MASTER_KEY
+              ValueFrom: !Ref MeiliMasterKeySecretArn
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref CloudWatchLogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: meili
+
+  # ECS Service
+  ECSService:
+    Type: AWS::ECS::Service
+    DependsOn:
+      - ALBListener
+      - KarakeepMountTarget1
+      - KarakeepMountTarget2
+    Properties:
+      ServiceName: !Sub '${Environment}-karakeep-service'
+      Cluster: !Ref ECSCluster
+      TaskDefinition: !Ref ECSTaskDefinition
+      DesiredCount: 1
+      LaunchType: FARGATE
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: DISABLED
+          SecurityGroups:
+            - !Ref ECSSecurityGroup
+          Subnets:
+            - !If
+              - CreateVpc
+              - !Ref PrivateSubnet1
+              - !Select [0, !Split [",", !Ref ExistingPrivateSubnetIds]]
+            - !If
+              - CreateVpc
+              - !Ref PrivateSubnet2
+              - !Select [1, !Split [",", !Ref ExistingPrivateSubnetIds]]
+      LoadBalancers:
+        - ContainerName: karakeep-web
+          ContainerPort: 3000
+          TargetGroupArn: !Ref ALBTargetGroup
+
+Outputs:
+  VPCId:
+    Description: VPC ID
+    Value: !If [CreateVpc, !Ref VPC, !Ref ExistingVpcId]
+    Export:
+      Name: !Sub '${Environment}-karakeep-vpc-id'
+
+  ALBDNSName:
+    Description: Application Load Balancer DNS Name
+    Value: !GetAtt ApplicationLoadBalancer.DNSName
+    Export:
+      Name: !Sub '${Environment}-karakeep-alb-dns'
+
+  ECSClusterName:
+    Description: ECS Cluster Name
+    Value: !Ref ECSCluster
+    Export:
+      Name: !Sub '${Environment}-karakeep-cluster-name'
+
+  AssetsBucketName:
+    Description: Assets S3 Bucket Name
+    Value: !Ref AssetsBucket
+    Export:
+      Name: !Sub '${Environment}-karakeep-assets-bucket'
+
+Conditions:
+  HasAssetBucketName: !Not [!Equals [!Ref AssetBucketName, ""]]
+  CreateVpc: !Equals [!Ref UseExistingVpc, "false"]

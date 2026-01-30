@@ -1,11 +1,16 @@
 ################# Monolith Builder ##############
 FROM rust:1-bookworm AS monolith_builder
 
+ARG CORPORATE_CA_CERT=corporate-ca.crt
+COPY ./docker/certs/${CORPORATE_CA_CERT} /usr/local/share/ca-certificates/${CORPORATE_CA_CERT}
+
 RUN apt-get update \
     && apt-get install --no-install-recommends -y \
+        ca-certificates \
         libssl-dev \
         pkg-config \
     && rm -rf /var/lib/apt/lists/* \
+    && update-ca-certificates \
     && cargo install monolith
 
 ################# Base Builder ##############
